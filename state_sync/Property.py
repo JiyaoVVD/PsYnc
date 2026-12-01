@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import itertools
+from copy import deepcopy
 from net.protos import ssproperty_pb2
 from net.protocol.Types import ALL_TYPES, Int, serialize_by_type
 
@@ -154,7 +156,7 @@ class Property:
 		if type not in ALL_SS_PROPERTY_TYPES:
 			raise RuntimeError("Unsupported value type: %r" % (type,))
 		self.type = type
-		self._codec = type()
+		self._codec = type() if type in ALL_TYPES else None
 		self.default = default
 		self.cond = cond
 
@@ -162,33 +164,33 @@ class Property:
 		self.name = name
 
 	def _get_value(self, instance):
-		if "_ss_property_values" not in instance.__dict__:
-			instance._ss_property_values = {}
-		return instance._ss_property_values.get(self.name, self.default)
+		return instance._get_property_value(self.name, self.default)
 
 	def _set_value(self, instance, value):
-		if "_ss_property_values" not in instance.__dict__:
-			instance._ss_property_values = {}
-		_wrap_property(instance, self.name, value)
-		instance._ss_property_values[self.name] = value
+		instance._set_property_value(self.name, value)
+
+	def _check_value(self, value):
+		valid = self._codec.check(value) if self._codec is not None else isinstance(value, self.type)
+		if not valid:
+			raise RuntimeError("Property %s value type incompatible: %s, should be %s" %
+				(self.name, type(value).__name__, self.type.__name__))
 
 	def __get__(self, instance, owner=None):
 		if instance is None:
 			return self
-		return self._get_value(instance)
+		try:
+			return self._get_value(instance)
+		except KeyError:
+			raise AttributeError(self.name) from None
 
 	def __set__(self, instance, value):
-		if not self._codec.check(value):
-			raise RuntimeError("Property %s value type incompatible: %s, should be %s" %
-				(self.name, type(value).__name__, self.type.__name__))
-		old_value = self._get_value(instance)
-		if value is old_value:
-			return
 		self._set_value(instance, value)
-		instance._make_dirty(self.name)
 
 	def serialize(self, instance):
-		return self._codec.serialize(self._get_value(instance))
+		value = self._get_value(instance)
+		if self._codec is None:
+			return serialize_by_type(value)
+		return self._codec.serialize(value)
 
 
 class PropertyHostMixin:
@@ -216,6 +218,18 @@ class PropertyHostMixin:
 		self._ss_property_dirty = {}
 		self._path = None	# path lazy init，用于记录当前对象的路径
 
+	def _get_property_value(self, name, default):
+		return self.__dict__.get("_ss_property_values", {}).get(name, default)
+
+	def _set_property_value(self, name, value):
+		prop = self._ss_properties[name]
+		prop._check_value(value)
+		if value is self._get_property_value(name, prop.default):
+			return
+		value = _wrap_property(self, name, value)
+		self.__dict__.setdefault("_ss_property_values", {})[name] = value
+		self._make_dirty(name)
+
 	def _preprocess_property(self, name, value):
 		if isinstance(value, PropertyHostMixin):
 			value._set_property(self.owner, self, name)
@@ -230,7 +244,7 @@ class PropertyHostMixin:
 
 	def _make_dirty(self, name):
 		owner = getattr(self, "owner", None)
-		if owner is self:
+		if owner is self and not isinstance(self, SyncDict):
 			key = (None, name)
 			value = None
 		else:
@@ -249,13 +263,28 @@ class PropertyHostMixin:
 		path = []
 		while parent is not None:
 			parent_key = getattr(container, "_parent_key", None)
-			if not parent_key:
+			if parent_key is None:
 				raise RuntimeError("Parent key for property %s in %s not found" % (container, parent))
 			path.append(parent_key)
 			container = parent
 			parent = getattr(parent, "parent", None)
 		self._path = path = list(reversed(path))
 		return path
+
+	def _is_attached_to_owner(self):
+		container = self
+		while container is not self.owner:
+			parent = container.parent
+			if parent is None:
+				return False
+			if isinstance(parent, SyncDict):
+				value = dict.get(parent, container._parent_key, _MISSING)
+			else:
+				value = parent._get_property_value(container._parent_key, _MISSING)
+			if value is not container:
+				return False
+			container = parent
+		return True
 
 	def pack_property(self):
 		mailbox = getattr(self, "mailbox", 0)
@@ -270,8 +299,13 @@ class PropertyHostMixin:
 				change = patch.changes.add(value=prop.serialize(self))
 				change.path.add(str_key=name)
 			else:
+				if not ref._is_attached_to_owner():
+					continue
 				path = ref._get_path_as_property()
-				change = patch.changes.add(value=serialize_by_type(ref[name]))
+				change = patch.changes.add()
+				# 没有 value 的变更表示删除，不能再读取已经移除的键。
+				if name in ref:
+					change.value.CopyFrom(serialize_by_type(ref[name]))
 				for key in path + [name]:
 					key_type = type(key)
 					if key_type is str:
@@ -283,6 +317,8 @@ class PropertyHostMixin:
 					else:
 						raise RuntimeError("Unsupported key type: %s" % key_type.__name__)
 		self._ss_property_dirty.clear()
+		if not patch.changes:
+			return None
 		data = patch.SerializeToString()
 		return data
 
@@ -293,41 +329,110 @@ class PropertyHostMixin:
 class SyncDict(dict, PropertyHostMixin):
 	"""
 	同步字典，支持嵌套。支持通过path一次同步某个字段
+	Property只声明类型、默认值和同步条件，值统一存储在字典中。
+	非None默认值在初始化时写入，删除后不会自动恢复。
+	pop和set None行为一致，都是直接移除元素
+	所有操作的粒度都落在property上，同步事件只有property的设置
+	clear和update都是批量生成属性同步事件
 	"""
 	def __init__(self, *args, **kwargs):
-		dict.__init__(self, *args, **kwargs)
+		values = dict(*args, **kwargs)
+		dict.__init__(self)
 		PropertyHostMixin.__init__(self)
+		defaults = {name: deepcopy(prop.default) for name, prop in self._ss_properties.items()
+			if prop.default is not None and name not in values}
+		defaults.update(values)
+		self.update(defaults)
+		self._ss_property_dirty.clear()
+
+	def _get_property_value(self, name, default):
+		return dict.__getitem__(self, name)
+
+	def _set_property_value(self, name, value):
+		self[name] = value
+
+	def _set_property(self, owner, parent, key):
+		super()._set_property(owner, parent, key)
+		for name, value in dict.items(self):
+			self._preprocess_property(name, value)
 
 	def __getattr__(self, key):
-		return self[key]
+		try:
+			return self[key]
+		except KeyError:
+			raise AttributeError(key) from None
 
 	def __setattr__(self, key, value):
-		value = _wrap_property(self, key, value)
-		if key in self:
+		if key.startswith("_") or key in ("owner", "parent"):
+			object.__setattr__(self, key, value)
+		else:
 			self[key] = value
-		dict.__setattr__(self, key, value)
-		self._make_dirty(key)
 
-	def __getitem__(self, key):
-		if key in self._ss_properties:
-			return self._ss_properties[key]._get_value(self)
-		return dict.__getitem__(self, key)
+	def __delattr__(self, key):
+		if key.startswith("_") or key in ("owner", "parent"):
+			object.__delattr__(self, key)
+		else:
+			try:
+				del self[key]
+			except KeyError:
+				raise AttributeError(key) from None
 
 	def __setitem__(self, key, value):
-		value = _wrap_property(self, key, value)
+		if value is None:
+			self.pop(key, None)
+			return
 		if key in self._ss_properties:
-			self._ss_properties[key].__set__(self, value)
+			self._ss_properties[key]._check_value(value)
+		if dict.get(self, key, _MISSING) is not value:
+			value = _wrap_property(self, key, value)
 		dict.__setitem__(self, key, value)
 		self._make_dirty(key)
 
+	def __delitem__(self, key):
+		dict.__delitem__(self, key)
+		self._make_dirty(key)
+
+	def __ior__(self, values):
+		self.update(values)
+		return self
+
+	def pop(self, key, default=_MISSING, /):
+		value = dict.pop(self, key, _MISSING)
+		if value is _MISSING:
+			if default is _MISSING:
+				raise KeyError(key)
+			return default
+		self._make_dirty(key)
+		return value
+
+	def popitem(self):
+		item = dict.popitem(self)
+		self._make_dirty(item[0])
+		return item
+
+	def clear(self):
+		if self:
+			for key in dict.keys(self):
+				self._make_dirty(key)
+			dict.clear(self)
+
+	def setdefault(self, key, default=None, /):
+		value = self.get(key, _MISSING)
+		if value is not _MISSING:
+			return value
+		self[key] = default
+		return self.get(key)
+
 	def update(self, *args, **kwargs):
-
-
+		values = dict(*args, **kwargs)
+		for key, value in values.items():
+			self[key] = value
 
 class SyncList(PropertyHostMixin):
 	"""
 	同步列表，支持嵌套。支持通过path一次同步某个字段
 	"""
+	pass
 
 
 ALL_SS_PROPERTY_TYPES = ALL_TYPES.union({SyncDict, SyncList})
